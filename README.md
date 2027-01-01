@@ -170,8 +170,12 @@ Raspberry Pi's work and copying it would misattribute them.
 
 ## Licence
 
-**No licence is asserted yet.** These are original scripts by the repository
-owner; without a licence file, default copyright applies and reuse is not granted.
-Add a `LICENSE` of your choosing to permit reuse. The experimental `cz-optocam`
-imports picamera2 (BSD-2-Clause) and python-evdev (BSD-3-Clause) but contains none
-of their code.
+**MIT** — see [LICENSE](LICENSE). `Copyright (c) 2026-2027 cvwong`. The range
+covers authorship (these scripts were written between 2026-11-20 and 2026-12-03 in
+the source repo) and this extraction.
+
+MIT covers the original scripts and documentation in this repository **only**.
+M5Stack's `camera_app` binary is not included and is not covered by it — its own
+terms are unstated, as noted above. `cz-optocam` imports picamera2 (BSD-2-Clause)
+and python-evdev (BSD-3-Clause) but contains none of their code, so nothing here
+inherits their notices.
