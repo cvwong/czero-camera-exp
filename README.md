@@ -5,22 +5,26 @@ Camera work for the **M5Stack CardputerZero** (Raspberry Pi Zero 2 W, 512 MB RAM
 [`cvwong/cardputerzero-OS-pigen`](https://github.com/cvwong/cardputerzero-OS-pigen),
 the pi-gen build for that device's console-first OS image.
 
-Three camera approaches live here. `cz-camera` now prefers a native C++ camera;
-the Python camera does not work, and **the reason it does not is the most useful
-thing in this repo** — it is not a camera problem at all. See
-[The picamera2 failure](#the-picamera2-failure). The M5 CameraApp remains the
-fallback in `cz-camera` for images without the native app.
+Two camera implementations live here. `cz-minicam` is the shipped native C++
+camera, and `cz-camera` is only its console launcher now. `cz-optocam` is the
+earlier Python attempt that never ran, and **the reason it did not is the most
+useful thing in this repo** — it is not a camera problem at all. See
+[The picamera2 failure](#the-picamera2-failure).
+
+M5Stack's CameraApp was used as a temporary fallback while `cz-minicam` was
+brought up. It has been removed from the image now that the native camera is
+verified on the device.
 
 ## Contents
 
 | File | What it is | State |
 |------|------------|-------|
-| `cz-camera` | Runs `cz-minicam` when installed; otherwise wraps the M5 `camera_app` on the panel and hands the console back cleanly | works |
+| `cz-camera` | Thin launcher: tmux guard, then `exec` of `cz-minicam` | works |
 | `cz-camera-present` | Exit 0 if a camera sensor is actually bound, 1 if not | works |
 | `cz-optocam` | Experimental picamera2 camera: live preview to the RGB565 framebuffer, keypad shutter, flip/mirror, gallery | **never ran on the device** — blocked by the Python bug below; host fixes and checks added |
-| `tests/cz-camera-restore.sh` | E2E test for the `cz-minicam` dispatch and the M5 console-restore path, with the ioctls *observed* through a mocked `python3` | passes |
+| `tests/cz-camera.sh` | Host test for the launcher: tmux guard, missing/non-executable app and `cz-minicam` dispatch | passes |
 | `tests/cz-optocam-host.py` | Host checks for `cz-optocam`: panel resolution, unblank ioctl, software flips, framebuffer validation, restore order | passes |
-| `cz-minicam.cpp`, `cz-minicam-core.hpp` | Native C++17 camera: direct RGB565 framebuffer, `rpicam-vid` viewfinder, `rpicam-still` shutter, small bitmap UI. No Python, Pillow, LVGL or libcamera-dev. | **host-tested; not yet run on the device** |
+| `cz-minicam.cpp`, `cz-minicam-core.hpp` | Native C++17 camera: direct RGB565 framebuffer, `rpicam-vid` viewfinder, `rpicam-still` shutter, small bitmap UI. No Python, Pillow, LVGL or libcamera-dev. | **verified on the device** (viewfinder + stills) |
 | `Makefile` | Builds `cz-minicam` and its host test | works on this host |
 | `package-deb.sh` | Packages the built binary as `cz-minicam` | works on this host |
 | `tests/cz-minicam-host.cpp` | Host checks for the native camera: panel resolution, sYCC→RGB565, scaling/crop, bitmap font | passes |
@@ -73,15 +77,16 @@ apps therefore avoid `re` entirely — `cz-cal` states outright that `re` is
 deliberately not imported. Prefer the C++ `rpicam-*` CLI tools, which use the same
 libcamera backend and are unaffected.
 
-## Why the M5 path won over the Python camera
+## History: the M5 fallback
 
-`cz-camera` wraps M5Stack's `camera_app` (C++/LVGL). It needs no Python camera
-stack, so the bug above never applies. The alternative that *does* work in Python
-is shelling out to `rpicam-still` / `rpicam-vid`.
+While the Python camera was blocked, the image wrapped M5Stack's `camera_app`
+(C++/LVGL). It worked because it did not need the Python camera stack. Its
+console problems are what drove the unblanking and panel-selection rules now
+implemented by `cz-minicam`.
 
-That choice was about the Python experiment. The native `cz-minicam` below is
-now preferred by `cz-camera`; the M5 wrapper remains as the fallback for images
-that do not install it.
+After `cz-minicam` was verified on the device, the M5 `.deb` was removed from the
+image, the fallback path was deleted from `cz-camera`, and the launcher's
+dependency on `camera_app` was dropped.
 
 `cz-optocam` is kept here because it is a complete, original implementation and
 becomes viable on a higher-RAM Pi, or once the CPython allocation is fixed. It was
@@ -100,7 +105,7 @@ unrunnable on this board.
   Pillow: libcamera has no `HFlip`/`VFlip` controls, and Picamera2 raises on
   them.
 - The panel framebuffer is resolved by its **320×170 `virtual_size`**, like
-  `cz-camera` and `cz-splash`, not hardcoded to `/dev/fb0`. The app unblanks the
+  `cz-minicam` and `cz-splash`, not hardcoded to `/dev/fb0`. The app unblanks the
   panel on entry and exit and refuses a framebuffer that is not 320×170 16bpp
   RGB565. `CZ_OPTOCAM_FB` forces a device; `CZ_OPTOCAM_SYSFS` relocates the
   sysfs tree for the host test.
@@ -114,8 +119,8 @@ unrunnable on this board.
 
 ## cz-minicam: native, no LVGL, no Pillow, no Python
 
-`cz-minicam` is an original, self-contained C++17 app for replacing the M5
-CameraApp wrapper without LVGL or any Python image stack. It needs only libc,
+`cz-minicam` is an original, self-contained C++17 app for the CardputerZero
+camera entry point, without LVGL or any Python image stack. It needs only libc,
 libstdc++ and the `rpicam-*` tools already installed by `rpicam-apps`.
 
 - **Viewfinder:** spawns
@@ -135,6 +140,8 @@ libstdc++ and the `rpicam-*` tools already installed by `rpicam-apps`.
   to `KD_GRAPHICS`, unblanks on entry and exit, restores `KD_TEXT`, flushes
   buffered keys and clears the console. Non-320×170 or non-RGB565 framebuffers
   are refused.
+- **Device status:** verified on the device (viewfinder and stills). The image
+  repo builds, tests and installs the package in `stage2/06`.
 - **Not yet implemented:** video recording, audio, gallery, zoom, flip
   controls. The app is intended to be launched from the device console; the OS
   image wires `cz-camera` and the launcher Camera entry to it.
@@ -161,17 +168,17 @@ rpicam-apps`.
 scan, `CZ_MINICAM_KEYPAD` forces the input device, and `CZ_MINICAM_DIR` sets
 the photo directory.
 
-## What the M5 fallback in cz-camera solves
+## What the camera has to get right on the console
 
 Getting a full-screen graphics app onto a **fbcon** panel and back is not just
-"run it". The M5 fallback in `cz-camera` handles three things that each looked
-like a dead device:
+"run it". The M5 wrapper used to handle these; `cz-minicam` now implements them
+itself:
 
 1. **`KD_GRAPHICS` detaches fbcon**, and the `panel-mipi-dbid` driver then powers
-   the panel down. `camera_app` also issues its own `FBIOBLANK`. Restoring
-   `KD_TEXT` on exit undoes *neither*, so the menu repaints into a dark panel.
-   The exit trap therefore restores text mode **and** explicitly unblanks
-   (`FBIOBLANK` / `VESA_NO_BLANKING`) **and** resets the console.
+   the panel down. The old M5 app also issued its own `FBIOBLANK`. Restoring
+   `KD_TEXT` alone undoes neither, so the camera explicitly unblanks on entry
+   and exit (`FBIOBLANK` / `VESA_NO_BLANKING`) and clears the console after
+   text mode is back.
 2. **The panel's framebuffer index is not stable across boots.** `fb0` has been
    both `panel-mipi-dbid` and `vc4drmfb`, and was seen to swap between two boots.
    So the panel is resolved by its **320×170 size**, never by a hardcoded index —
@@ -180,16 +187,9 @@ like a dead device:
 3. **Buffered keys** are flushed (`TCIFLUSH`) when returning to text mode, so keys
    typed during the camera do not leak into the menu.
 
-It also refuses to run inside tmux, where it cannot own the VT.
-
-`cz-optocam` and the native `cz-minicam` follow the same panel-resolution and
-unblank rules themselves. `cz-camera` dispatches to `cz-minicam` before any of
-the M5 one-shot setup runs.
-
-`tests/cz-camera-restore.sh` mocks `python3` so the ioctls are **observed**, not
-merely grepped for in the source, and tests *which* fb gets unblanked as hard as
-the unblank itself. It also checks that an installed `cz-minicam` wins over
-`camera_app` and that the tmux guard runs before the dispatch.
+`cz-camera` still refuses to run inside tmux, where `cz-minicam` could not own
+the VT, before it execs the app. The old wrapper test that mocked the M5 VT calls
+was removed with the wrapper; `tests/cz-camera.sh` now covers the thin launcher.
 
 ## What cz-camera-present actually solves
 
@@ -199,40 +199,41 @@ bound on I2C behind the CSI mux (`imx219`, `imx477`, `imx708`, `ov5647`), and fa
 back to `rpicam-hello --list-cameras`, which enumerates only sensors that probed.
 The result is cached in `/dev/shm` (per-boot tmpfs, writable without root).
 
-## The M5 binary is not included
+## M5 CameraApp removed
 
-The fallback in `cz-camera` expects `/usr/bin/camera_app`, provided by M5Stack's
-package `Camera_1.0.4_m5stack1_arm64.deb` (`Package: camera`,
-`Version: 1.0.4-m5stack1`, `Maintainer: M5Stack <support@m5stack.com>`). It is
-only used when `/usr/local/bin/cz-minicam` is absent.
+M5Stack's CameraApp was the temporary fallback while `cz-minicam` was brought up.
+After the native camera was verified on the device, the M5 `.deb` was removed
+from the image, the fallback in `cz-camera` was deleted, and the launcher no
+longer requires `camera_app`. The image stage also purges the retired package
+(`camera`) from cached pi-gen rootfses.
 
-**That binary is deliberately not redistributed here.** Its control file declares
-no `License` field, and the only licence inside the package
-(`usr/share/doc/camera_app/third-party-assets-license.txt`) covers **fonts and
-icons**, not the application. With no clear grant, republishing it would be
-guesswork. Obtain it from M5Stack / the CardputerZero package pool.
+**That binary was never redistributed here.** Its control file declared no
+`License` field, and the only licence inside the package
+(`usr/share/doc/camera_app/third-party-assets-license.txt`) covered **fonts and
+icons**, not the application.
 
 `cz-camera` and `cz-camera-present` are original shell scripts and stand alone.
 
 ## A different camera failure, often confused with this one
 
-If `camera_app` or `rpicam-hello` reports **"No cameras available"** while
-`libcamera-hello` works when run as root, suspect **group membership**, not
-picamera2 and not the sensor. A hand-made login account can lack the groups the
-image's first-boot account gets: `/dev/dma_heap/*` is `root:video`, so a user
-outside `video` cannot allocate buffers. Check `id` before debugging the camera.
+If `rpicam-hello` reports **"No cameras available"** while `libcamera-hello` works
+when run as root, suspect **group membership**, not the sensor. A hand-made login
+account can lack the groups the image's first-boot account gets:
+`/dev/dma_heap/*` is `root:video`, so a user outside `video` cannot allocate
+buffers. Check `id` before debugging the camera.
 
 ## Running the tests
 
 ```sh
-bash tests/cz-camera-restore.sh
+bash tests/cz-camera.sh
 python3 tests/cz-optocam-host.py
 make test
 ```
 
-No camera, no panel and no root needed — `python3`, `fgconsole` and `clear` are
-mocked, and the sysfs layout is faked. The test clears an inherited `TMUX` at
-the top; the tmux-guard case sets it explicitly.
+No camera, no panel and no root needed. `tests/cz-camera.sh` stubs `cz-minicam`
+and checks the tmux guard, the missing/non-executable-app errors and the exec
+dispatch. It clears an inherited `TMUX` at the top; the tmux-guard case sets it
+explicitly.
 
 `tests/cz-optocam-host.py` stubs `numpy`, `picamera2` and `evdev`, fakes the
 sysfs tree and the framebuffer ioctls, and checks the panel resolution,
@@ -254,9 +255,9 @@ Extracted from `cvwong/cardputerzero-OS-pigen`:
   from `f192410`, then changed here to fix the upright default/software flips,
   resolve and unblank the panel framebuffer, and validate the RGB565 format
   (covered by `tests/cz-optocam-host.py`).
-- `cz-camera`, `cz-camera-present`, `tests/cz-camera-restore.sh` — current tree at
-  the time of extraction. `cz-camera` and its test were changed in both repos to
-  add the `cz-minicam` dispatch; the test path points at `../cz-camera` here.
+- `cz-camera`, `cz-camera-present` — original shell scripts from the source repo.
+  `cz-camera` is now the thin launcher for `cz-minicam`; the old M5 wrapper and
+  its restore test were removed.
 - `cz-minicam.cpp`, `cz-minicam-core.hpp`, `Makefile` and
   `tests/cz-minicam-host.cpp` and `package-deb.sh` — original work for this repo.
 
@@ -267,10 +268,10 @@ Raspberry Pi's work and copying it would misattribute them.
 ## Licence
 
 **MIT** — see [LICENSE](LICENSE). `Copyright (c) 2026-2027 cvwong`. The range
-covers authorship (these scripts were written between 2026-11-20 and 2026-12-03 in
-the source repo) and this extraction.
+covers the original scripts from the source repo plus the native camera code and
+this extraction.
 
-MIT covers the original scripts and documentation in this repository **only**.
+MIT covers the original code and documentation in this repository **only**.
 M5Stack's `camera_app` binary is not included and is not covered by it — its own
 terms are unstated, as noted above. `cz-optocam` imports picamera2 (BSD-2-Clause)
 and python-evdev (BSD-3-Clause) but contains none of their code, so nothing here

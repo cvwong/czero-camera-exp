@@ -1,69 +1,13 @@
 #!/bin/bash
-# cz-camera — run the native camera when present, else wrap M5's CameraApp.
+# cz-camera — launch the native camera on the device console.
 #
-# cz-minicam owns the VT, framebuffer and unblanking itself, so it is exec'd
-# directly. Everything below it is the old M5 wrapper, kept as the fallback for
-# images that do not install cz-minicam.
-APP="${CZ_CAMERA_APP:-/usr/bin/camera_app}"
+# cz-minicam owns the VT, framebuffer and unblanking itself; this wrapper keeps
+# the existing launcher command and refuses to run inside tmux, where it could
+# not own the console.
 MINICAM="${CZ_CAMERA_MINICAM:-/usr/local/bin/cz-minicam}"
-KB=/dev/input/by-path/platform-3f804000.i2c-event
-SYSFS="${CZ_CAMERA_SYSFS:-/sys/class/graphics}"
 if [ -n "${TMUX:-}" ]; then
     echo "Leave tmux first: cz-menu -> 0, then 'exit'. Then run: cz-camera"
     exit 1
 fi
-if [ -x "$MINICAM" ]; then
-    exec "$MINICAM"
-fi
-[ -x "$APP" ] || { echo "no camera app installed"; exit 1; }
-
-export LV_LINUX_FBDEV_DEVICE=/dev/fb0
-[ -e "$KB" ] && export LV_LINUX_KEYBOARD_DEVICE="$KB"
-VT="/dev/tty$(fgconsole 2>/dev/null || echo 1)"
-
-vtmode() {
-    python3 - "$VT" "$1" <<'PY'
-import sys, os, fcntl, termios
-dev, mode = sys.argv[1], sys.argv[2]
-fd = os.open(dev, os.O_RDWR)
-if mode == 'text':
-    termios.tcflush(fd, termios.TCIFLUSH)   # drop keys the console buffered
-fcntl.ioctl(fd, 0x4B3A, 0x01 if mode == 'graphics' else 0x00)
-os.close(fd)
-PY
-}
-
-# Switching the VT to KD_GRAPHICS detaches fbcon, and the panel-mipi-dbid driver
-# then powers the panel down; camera_app issues FBIOBLANK on the framebuffer it
-# draws to as well. Restoring KD_TEXT undoes neither, so without an explicit
-# unblank the console is redrawn into a dark panel and the device looks dead on
-# the way out of the camera - the same failure cz-splash guards against.
-#
-# The fb index is not stable across boots (fb0 has been both panel-mipi-dbid and
-# vc4drmfb, and was seen to swap between two boots), so resolve the panel by its
-# 320x170 size the way cz-splash, cz-standby.sh and lcd-console do, and fall back
-# to the device camera_app was pointed at. Never hardcode an index here.
-panel_fb() {
-    local d
-    for d in "$SYSFS"/fb[0-9]*; do
-        [ -r "$d/virtual_size" ] || continue
-        case "$(cat "$d/virtual_size" 2>/dev/null)" in
-            320,170|170,320) echo "/dev/${d##*/}"; return 0 ;;
-        esac
-    done
-    echo "$LV_LINUX_FBDEV_DEVICE"
-}
-
-unblank() {
-    python3 -c 'import os,fcntl,sys
-try:
-    fd = os.open(sys.argv[1], os.O_RDWR)
-    fcntl.ioctl(fd, 0x4611, 0)   # FBIOBLANK, VESA_NO_BLANKING
-    os.close(fd)
-except Exception:
-    pass' "$1" 2>/dev/null
-}
-
-trap 'vtmode text; unblank "$(panel_fb)"; printf "\033c"; clear' EXIT INT TERM
-vtmode graphics
-"$APP"
+[ -x "$MINICAM" ] || { echo "cz-minicam not installed"; exit 1; }
+exec "$MINICAM"
