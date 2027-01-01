@@ -1,5 +1,6 @@
 #!/bin/bash
-# E2E test for cz-camera's console restore path.
+# E2E test for cz-camera: the cz-minicam dispatch and the M5 fallback's console
+# restore path.
 #
 # cz-camera switches the VT to KD_GRAPHICS so camera_app can own the panel, and
 # camera_app issues FBIOBLANK of its own. Restoring KD_TEXT on exit undoes
@@ -15,6 +16,7 @@
 # from not unblanking at all.
 # Run: bash tests/cz-camera-restore.sh
 set -u
+unset TMUX
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CZ="$HERE/../cz-camera"
 WORK=$(mktemp -d)
@@ -23,6 +25,9 @@ MOCK="$WORK/bin"; mkdir -p "$MOCK"
 SYS="$WORK/sys"
 
 export CZ_TEST_CALLS="$WORK/calls.log"
+# The M5-wrapper cases must not accidentally pick up a cz-minicam installed on
+# the developer's machine. The dispatch case overrides this.
+export CZ_CAMERA_MINICAM="$WORK/no-cz-minicam"
 
 # cz-camera invokes python3 two ways, and the mock has to tell them apart:
 #   vtmode  -> `python3 - <vt> <mode>`, program on stdin, last arg is the mode
@@ -50,6 +55,8 @@ APPSTUB="$WORK/fake-camera_app"
 printf '#!/bin/sh\nexit 0\n' > "$APPSTUB"; chmod +x "$APPSTUB"
 LINGER="$WORK/lingering-camera_app"
 printf '#!/bin/sh\nexec sleep 30\n' > "$LINGER"; chmod +x "$LINGER"
+MINISTUB="$WORK/fake-cz-minicam"
+printf '#!/bin/sh\necho MINICAM RAN\n' > "$MINISTUB"; chmod +x "$MINISTUB"
 
 fail=0
 ok()  { printf 'PASS: %s\n' "$1"; }
@@ -125,17 +132,31 @@ wait "$pid" 2>/dev/null
 case "$(calls)" in *FBIOBLANK*) ok "SIGTERM also unblanks (a killed camera cannot leave a dark panel)" ;;
     *) bad "SIGTERM left the panel blanked" ;; esac
 
+echo "=== cz-minicam is preferred when installed ==="
+sys_reset; mkfb fb0 '320,170'; : > "$CZ_TEST_CALLS"
+out=$(CZ_CAMERA_MINICAM="$MINISTUB" CZ_CAMERA_APP="$WORK/nonexistent" \
+    CZ_CAMERA_SYSFS="$SYS" bash "$CZ" 2>&1); rc=$?
+[ "$rc" = 0 ] && ok "native camera runs even when camera_app is absent" \
+    || bad "native dispatch exit was $rc"
+case "$out" in *"MINICAM RAN"*) ok "dispatch execs cz-minicam" ;;
+    *) bad "dispatch did not reach cz-minicam: $out" ;; esac
+[ -z "$(calls)" ] && ok "native dispatch never runs the M5 VT wrapper" \
+    || bad "native dispatch touched the VT: $(calls)"
+
 echo "=== the guards still short-circuit before touching the panel ==="
 rm -rf "$SYS"; mkfb fb0 '320,170'; : > "$CZ_TEST_CALLS"
-out=$(TMUX=/tmp/fake,1,0 CZ_CAMERA_APP="$APPSTUB" CZ_CAMERA_SYSFS="$SYS" bash "$CZ" 2>&1); rc=$?
+out=$(TMUX=/tmp/fake,1,0 CZ_CAMERA_MINICAM="$MINISTUB" CZ_CAMERA_APP="$APPSTUB" \
+    CZ_CAMERA_SYSFS="$SYS" bash "$CZ" 2>&1); rc=$?
 [ "$rc" = 1 ] && ok "inside tmux it refuses with exit 1" || bad "tmux guard exit was $rc"
 case "$out" in *"Leave tmux first"*) ok "and says why" ;; *) bad "no tmux guidance: $out" ;; esac
+case "$out" in *"MINICAM RAN"*) bad "tmux guard did not precede cz-minicam" ;;
+    *) ok "cz-minicam is not reached inside tmux" ;; esac
 [ -z "$(calls)" ] && ok "and issues no ioctls at all (panel untouched)" \
     || bad "the tmux path touched the VT: $(calls)"
 : > "$CZ_TEST_CALLS"
 out=$(CZ_CAMERA_APP="$WORK/nonexistent" CZ_CAMERA_SYSFS="$SYS" bash "$CZ" 2>&1); rc=$?
-[ "$rc" = 1 ] && ok "missing camera_app exits 1" || bad "missing-app exit was $rc"
-case "$out" in *"camera_app not installed"*) ok "and reports it" ;; *) bad "no message: $out" ;; esac
+[ "$rc" = 1 ] && ok "missing camera apps exit 1" || bad "missing-app exit was $rc"
+case "$out" in *"no camera app installed"*) ok "and reports it" ;; *) bad "no message: $out" ;; esac
 [ -z "$(calls)" ] && ok "and issues no ioctls" || bad "the missing-app path touched the VT: $(calls)"
 
 echo "=== the app still gets the framebuffer and keypad it expects ==="

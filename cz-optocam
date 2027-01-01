@@ -19,7 +19,7 @@ import subprocess
 from datetime import datetime
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from picamera2 import Picamera2
 from evdev import InputDevice, ecodes
 
@@ -44,6 +44,45 @@ def log(msg):
     sys.stderr.flush()
 
 
+def resolve_panel_fb(sysfs=None, fallback=FB):
+    """Find the 320x170 panel framebuffer by size, never by index.
+
+    fb0 can be the HDMI output when a monitor came up first; the panel is then
+    fb1.  Prefer a landscape 320x170 match, then a rotated 170x320 one, and fall
+    back to fb0 only when nothing matches.  CZ_OPTOCAM_FB forces a device;
+    CZ_OPTOCAM_SYSFS relocates the sysfs tree for the host test.
+    """
+    override = os.environ.get("CZ_OPTOCAM_FB")
+    if override:
+        return override
+    if sysfs is None:
+        sysfs = os.environ.get("CZ_OPTOCAM_SYSFS", "/sys/class/graphics")
+    portrait = None
+    for d in sorted(glob.glob(os.path.join(sysfs, "fb[0-9]*"))):
+        try:
+            with open(os.path.join(d, "virtual_size")) as f:
+                size = f.read().strip()
+        except OSError:
+            continue
+        if size == "320,170":
+            return "/dev/" + os.path.basename(d)
+        if size == "170,320" and portrait is None:
+            portrait = "/dev/" + os.path.basename(d)
+    return portrait or fallback
+
+
+def unblank(path):
+    """Wake the panel; KD_GRAPHICS alone can leave it at FB_BLANK_POWERDOWN."""
+    try:
+        fd = os.open(path, os.O_RDWR)
+        try:
+            fcntl.ioctl(fd, 0x4611, 0)   # FBIOBLANK, VESA_NO_BLANKING
+        finally:
+            os.close(fd)
+    except OSError as e:
+        log("unblank %s: %s" % (path, e))
+
+
 def current_vt():
     try:
         n = subprocess.check_output(["fgconsole"], stderr=subprocess.DEVNULL).decode().strip()
@@ -63,8 +102,8 @@ def vt_graphics(on):
         log("vt mode: %s" % e)
 
 
-def fb_params():
-    fd = os.open(FB, os.O_RDWR)
+def fb_params(fb_path):
+    fd = os.open(fb_path, os.O_RDWR)
     v = fcntl.ioctl(fd, 0x4600, bytearray(160))   # FBIOGET_VSCREENINFO
     f = fcntl.ioctl(fd, 0x4602, bytearray(80))    # FBIOGET_FSCREENINFO
     os.close(fd)
@@ -78,13 +117,23 @@ def fb_params():
 
 
 class Screen:
-    def __init__(self):
-        xres, yres, bpp, bits, self.line_len = fb_params()
-        log("fb %dx%d %dbpp bits=%s line_len=%d" % (xres, yres, bpp, bits, self.line_len))
-        self.fd = os.open(FB, os.O_RDWR)
+    def __init__(self, fb_path=FB):
+        self.fb_path = fb_path
+        xres, yres, bpp, bits, self.line_len = fb_params(fb_path)
+        log("fb %s %dx%d %dbpp bits=%s line_len=%d"
+            % (fb_path, xres, yres, bpp, bits, self.line_len))
+        if (xres, yres) != (W, H):
+            raise RuntimeError("%s is %dx%d, expected the %dx%d panel"
+                               % (fb_path, xres, yres, W, H))
+        if bpp != 16 or bits != (11, 5, 5, 6, 0, 5):
+            raise RuntimeError("%s is not 16bpp RGB565 (bpp=%d, bits=%r)"
+                               % (fb_path, bpp, bits))
+        if self.line_len < W * 2:
+            raise RuntimeError("%s line length %d is too short for %d pixels"
+                               % (fb_path, self.line_len, W))
+        self.fd = os.open(fb_path, os.O_RDWR)
         self.mm = mmap.mmap(self.fd, self.line_len * yres, mmap.MAP_SHARED,
                             mmap.PROT_WRITE | mmap.PROT_READ)
-        self.rgb565 = (bits == (11, 5, 5, 6, 0, 5))
 
     def blit(self, img):
         # img: PIL RGB W x H
@@ -129,27 +178,41 @@ class Camera:
             lores={"size": PREVIEW_SIZE, "format": "RGB888"})
         self.picam2.configure(cfg)
         self.picam2.start()
-        self.hflip = 0
-        self.vflip = 0
+        # The IMX219 module is mounted upside down.  Both flips is a 180-degree
+        # rotation, so this is the upright orientation on this board.
+        self.hflip = 1
+        self.vflip = 1
 
     def preview(self):
         arr = self.picam2.capture_array("lores")     # (240,320,3)
         top = (arr.shape[0] - H) // 2
         arr = arr[top:top + H, :W, :]
-        return Image.fromarray(arr)
+        return self._orient(Image.fromarray(arr))
 
     def capture(self, path):
         arr = self.picam2.capture_array("main")
-        Image.fromarray(arr).save(path, "JPEG", quality=92)
+        self._orient(Image.fromarray(arr)).save(path, "JPEG", quality=92)
+
+    _FLIP_ORDER = ((1, 1), (1, 0), (0, 1), (0, 0))
+    _FLIP_NAME = {(1, 1): "flip:180", (1, 0): "flip:H",
+                  (0, 1): "flip:V", (0, 0): "flip:off"}
+
+    def _orient(self, img):
+        if self.vflip:
+            img = ImageOps.flip(img)
+        if self.hflip:
+            img = ImageOps.mirror(img)
+        return img
 
     def cycle_flip(self):
-        # off -> h -> v -> hv -> off
+        # libcamera has no HFlip/VFlip controls (set_controls would raise
+        # "Control HFlip is not advertised by libcamera").  Flip the small
+        # preview and still frames in software instead.
         state = (self.hflip, self.vflip)
-        nxt = {(0, 0): (1, 0), (1, 0): (0, 1), (0, 1): (1, 1), (1, 1): (0, 0)}[state]
+        nxt = self._FLIP_ORDER[(self._FLIP_ORDER.index(state) + 1)
+                               % len(self._FLIP_ORDER)]
         self.hflip, self.vflip = nxt
-        self.picam2.set_controls({"HFlip": self.hflip, "VFlip": self.vflip})
-        return {(0, 0): "flip:off", (1, 0): "flip:H", (0, 1): "flip:V",
-                (1, 1): "flip:HV"}[nxt]
+        return self._FLIP_NAME[nxt]
 
     def close(self):
         try:
@@ -174,8 +237,8 @@ def list_photos():
 
 
 class App:
-    def __init__(self):
-        self.screen = Screen()
+    def __init__(self, fb_path=FB):
+        self.screen = Screen(fb_path)
         self.cam = Camera()
         self.dev = InputDevice(KEYPAD)
         self.font = get_font(14)
@@ -318,10 +381,12 @@ def main():
     if not os.path.exists(KEYPAD):
         print("keypad not found: %s" % KEYPAD)
         return 1
+    fb = resolve_panel_fb()
     app = None
     vt_graphics(True)
+    unblank(fb)
     try:
-        app = App()
+        app = App(fb)
         app.run()
     except KeyboardInterrupt:
         pass
@@ -332,6 +397,7 @@ def main():
         if app:
             app.close()
         vt_graphics(False)
+        unblank(fb)
         sys.stdout.write("\033c")
         sys.stdout.flush()
     return 0
